@@ -104,6 +104,10 @@ public sealed class MainForm : Form
         openLocation.Click += (_, _) => OpenProcessLocation();
         var terminate = new Button { Text = "프로세스 종료", AutoSize = true };
         terminate.Click += (_, _) => StopSelectedProcess();
+        var registerTetheringRule = new Button { Text = "테더링 차단 등록", AutoSize = true };
+        registerTetheringRule.Click += (_, _) => RegisterTetheringRuleForSelectedProcess();
+        var manageTetheringRules = new Button { Text = "차단 규칙 관리", AutoSize = true };
+        manageTetheringRules.Click += (_, _) => ManageTetheringRules();
         var export = new Button { Text = "CSV 저장", AutoSize = true };
         export.Click += (_, _) => SaveCsv();
         var about = new Button { Text = "사용 안내", AutoSize = true };
@@ -111,7 +115,8 @@ public sealed class MainForm : Form
 
         bar.Controls.AddRange(new Control[]
         {
-            _summary, _captureButton, _pauseButton, reset, details, openLocation, terminate, export, about
+            _summary, _captureButton, _pauseButton, reset, details, openLocation, terminate,
+            registerTetheringRule, manageTetheringRules, export, about
         });
 
         _grid.Dock = DockStyle.Fill;
@@ -517,6 +522,81 @@ public sealed class MainForm : Form
         {
             MessageBox.Show("프로세스를 종료하지 못했습니다.\n" + ex.Message,
                 "종료 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void RegisterTetheringRuleForSelectedProcess()
+    {
+        var pid = GetSelectedPid();
+        if (pid == null)
+        {
+            MessageBox.Show("먼저 규칙을 등록할 프로세스를 선택하세요.", "테더링 차단 등록");
+            return;
+        }
+
+        try
+        {
+            using var process = Process.GetProcessById(pid.Value);
+            var name = process.ProcessName;
+            if (IsProtectedProcess(pid.Value, name))
+            {
+                MessageBox.Show(
+                    $"{name} (PID {pid})은(는) Windows 핵심/서비스 프로세스이거나 이 모니터 자체라 규칙 대상으로 등록할 수 없습니다.",
+                    "등록 보호", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var path = process.MainModule?.FileName;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                MessageBox.Show("이 프로세스의 실행 파일 위치를 확인할 수 없습니다.", "테더링 차단 등록",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (TetheringRuleManager.IsWindowsSystemPath(path))
+            {
+                MessageBox.Show("Windows 폴더의 실행 파일은 자동 종료 규칙 대상으로 등록할 수 없습니다.",
+                    "등록 보호", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var answer = MessageBox.Show(
+                this,
+                $"{name} (PID {pid})의 실행 파일에 규칙을 등록할까요?\n\n{path}\n\n" +
+                $"SSID가 '{TetheringRuleManager.BlockedSsid}'이거나 Windows 데이터 통신 연결이면 " +
+                "이 경로와 일치하는 실행 중 프로세스들을 강제 종료합니다. 같은 앱의 다른 인스턴스도 대상이 됩니다.\n\n" +
+                "조건이 해제되면 EXE를 한 번 다시 실행하지만, 저장하지 않은 작업·열린 파일·원래 실행 인수는 복구되지 않습니다. " +
+                "규칙 설치와 동시에 감시 작업을 시작합니다.",
+                "테더링 차단 규칙 확인",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (answer != DialogResult.Yes) return;
+
+            var rule = TetheringRuleManager.Register(path, name);
+            MessageBox.Show(
+                $"규칙과 작업 스케줄러 등록을 완료했습니다.\n\n{rule.ProcessName}\n{rule.ExecutablePath}\n\n" +
+                "현재 연결이 차단 조건에 해당하면 프로세스가 곧 종료됩니다. 조건이 해제되면 EXE가 기본 인수로 다시 실행됩니다.",
+                "테더링 차단 등록",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("테더링 차단 규칙을 등록하지 못했습니다.\n" + ex.Message,
+                "등록 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void ManageTetheringRules()
+    {
+        try
+        {
+            TetheringRuleManager.ShowRuleManager(this);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("등록된 규칙을 불러오지 못했습니다.\n" + ex.Message,
+                "규칙 관리 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
