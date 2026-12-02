@@ -1,0 +1,14 @@
+# .NET build outputs
+**/bin/
+**/obj/
+
+# Local published binaries
+/release/
+
+# User-specific IDE files
+.vs/
+*.user
+*.suo
+
+# Default traffic export (may contain local process and network details)
+NetMon/network-traffic.csv
