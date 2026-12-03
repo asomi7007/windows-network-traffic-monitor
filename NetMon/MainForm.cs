@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -14,7 +15,57 @@ using Microsoft.Diagnostics.Tracing.Session;
 
 namespace NetMon;
 
-internal readonly record struct ConnectionKey(int ProcessId, string Protocol, int LocalPort, string RemoteAddress);
+internal readonly struct ConnectionKey : IEquatable<ConnectionKey>
+{
+    public ConnectionKey(int processId, string protocol, int localPort, string remoteAddress)
+    {
+        ProcessId = processId;
+        Protocol = protocol;
+        LocalPort = localPort;
+        RemoteAddress = remoteAddress;
+    }
+
+    public int ProcessId { get; }
+    public string Protocol { get; }
+    public int LocalPort { get; }
+    public string RemoteAddress { get; }
+
+    public bool Equals(ConnectionKey other) =>
+        ProcessId == other.ProcessId &&
+        LocalPort == other.LocalPort &&
+        string.Equals(Protocol, other.Protocol, StringComparison.Ordinal) &&
+        string.Equals(RemoteAddress, other.RemoteAddress, StringComparison.Ordinal);
+
+    public override bool Equals(object obj) => obj is ConnectionKey other && Equals(other);
+
+    public override int GetHashCode()
+    {
+        unchecked
+        {
+            var hash = ProcessId;
+            hash = (hash * 397) ^ LocalPort;
+            hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Protocol ?? string.Empty);
+            hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(RemoteAddress ?? string.Empty);
+            return hash;
+        }
+    }
+}
+
+internal sealed class ProcessTrafficSnapshot
+{
+    public ProcessTrafficSnapshot(int pid, long sent, long received, string[] connections)
+    {
+        Pid = pid;
+        Sent = sent;
+        Received = received;
+        Connections = connections;
+    }
+
+    public int Pid { get; }
+    public long Sent { get; }
+    public long Received { get; }
+    public string[] Connections { get; }
+}
 
 internal sealed class Traffic
 {
@@ -24,10 +75,15 @@ internal sealed class Traffic
 
 public sealed class MainForm : Form
 {
+    private const double HighTrafficThresholdBytesPerSecond = 3 * 1024 * 1024;
+    private const double HighTrafficDurationSeconds = 3;
     private readonly object _gate = new();
     private readonly Dictionary<ConnectionKey, Traffic> _traffic = new();
     private readonly Dictionary<int, string> _processNames = new();
+    private readonly Dictionary<int, string> _processPaths = new();
     private readonly Dictionary<(int Pid, string ProcessName), string> _processDescriptions = new();
+    private readonly Dictionary<int, (long Sent, long Received)> _lastProcessTotals = new();
+    private readonly Dictionary<int, double> _highTrafficDurations = new();
     private static readonly Dictionary<string, string> KnownDescriptions = new(StringComparer.OrdinalIgnoreCase)
     {
         ["chrome"] = "Google Chrome 웹 브라우저",
@@ -56,11 +112,18 @@ public sealed class MainForm : Form
     private readonly Button _captureButton = new() { Text = "추적 중지", AutoSize = true };
     private readonly Button _pauseButton = new() { Text = "일시정지", AutoSize = true };
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    private readonly NotifyIcon _trayIcon = new();
     private TraceEventSession _session;
     private long _lastTotal;
     private DateTime _lastRefresh = DateTime.UtcNow;
+    private DateTime _lastProcessSampleTime;
+    private double _trayUploadRate;
+    private double _trayDownloadRate;
+    private string _highTrafficProcessName;
+    private double _highTrafficProcessRate;
     private volatile bool _captureActive;
     private volatile bool _paused;
+    private bool _exitRequested;
 
     public MainForm()
     {
@@ -159,10 +222,28 @@ public sealed class MainForm : Form
         Controls.Add(_grid);
         Controls.Add(footer);
         Controls.Add(bar);
+        InitializeTrayIcon();
         _timer.Tick += (_, _) => RefreshGrid();
         _timer.Start();
         Shown += (_, _) => StartCapture();
-        FormClosing += (_, _) => StopCapture(showErrors: false);
+        Resize += (_, _) =>
+        {
+            if (WindowState == FormWindowState.Minimized)
+                HideToTray();
+        };
+        FormClosing += (_, e) =>
+        {
+            if (!_exitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
+
+            StopCapture(showErrors: false);
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        };
     }
 
     private void StartCapture()
@@ -280,7 +361,11 @@ public sealed class MainForm : Form
     private void RememberProcess(int pid, string name)
     {
         if (pid <= 0 || string.IsNullOrWhiteSpace(name)) return;
-        lock (_gate) _processNames[pid] = name;
+        lock (_gate)
+        {
+            _processNames[pid] = name;
+            _processPaths.Remove(pid);
+        }
     }
 
     private void Record(int pid, int bytes, IPAddress remote, int remotePort, int localPort, string protocol, bool sent)
@@ -314,19 +399,19 @@ public sealed class MainForm : Form
 
         var allProcessRows = snapshot
             .GroupBy(x => x.Key.ProcessId)
-            .Select(group => new
-            {
-                Pid = group.Key,
-                Sent = group.Sum(x => x.Value.Sent),
-                Received = group.Sum(x => x.Value.Received),
-                Connections = group
+            .Select(group => new ProcessTrafficSnapshot(
+                group.Key,
+                group.Sum(x => x.Value.Sent),
+                group.Sum(x => x.Value.Received),
+                group
                     .OrderByDescending(x => x.Value.Sent + x.Value.Received)
                     .Select(x => $"{x.Key.Protocol} {x.Key.RemoteAddress}")
                     .Distinct()
                     .Take(3)
-            })
+                    .ToArray()))
             .ToArray();
 
+        UpdateTrayRates(allProcessRows, names);
         long total = allProcessRows.Sum(x => x.Sent + x.Received);
         var processRows = allProcessRows
             .OrderByDescending(x => x.Sent + x.Received)
@@ -347,6 +432,11 @@ public sealed class MainForm : Form
         foreach (var row in processRows)
         {
             var processName = names.TryGetValue(row.Pid, out var name) ? name : GetProcessName(row.Pid);
+            var executablePath = GetProcessExecutablePath(row.Pid);
+            if (!string.IsNullOrWhiteSpace(executablePath))
+            {
+                lock (_gate) _processPaths[row.Pid] = executablePath;
+            }
             var description = GetProcessDescription(row.Pid, processName);
             var index = _grid.Rows.Add(
                 processName,
@@ -366,6 +456,157 @@ public sealed class MainForm : Form
             selectedRow.Selected = true;
         }
     }
+
+    private void InitializeTrayIcon()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("창 열기", null, (_, _) => RestoreFromTray());
+        menu.Items.Add("종료", null, (_, _) =>
+        {
+            _exitRequested = true;
+            Close();
+        });
+
+        _trayIcon.Text = "NetMon: 네트워크 사용량 모니터";
+        _trayIcon.ContextMenuStrip = menu;
+        _trayIcon.Icon = CreateTrayIcon("0k", "0k", highTraffic: false);
+        _trayIcon.Visible = true;
+        _trayIcon.MouseDoubleClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+                RestoreFromTray();
+        };
+    }
+
+    private void UpdateTrayRates(
+        IEnumerable<ProcessTrafficSnapshot> processRows,
+        IReadOnlyDictionary<int, string> names)
+    {
+        var now = DateTime.UtcNow;
+        var elapsed = _lastProcessSampleTime == default
+            ? 0
+            : Math.Max((now - _lastProcessSampleTime).TotalSeconds, 0.001);
+        var currentTotals = new Dictionary<int, (long Sent, long Received)>();
+        double totalSentRate = 0;
+        double totalReceivedRate = 0;
+        var highRate = 0d;
+        var highProcessName = (string)null;
+
+        foreach (var row in processRows)
+        {
+            currentTotals[row.Pid] = (row.Sent, row.Received);
+
+            if (elapsed <= 0 || !_captureActive || _paused ||
+                !_lastProcessTotals.TryGetValue(row.Pid, out var previous))
+            {
+                _highTrafficDurations.Remove(row.Pid);
+                continue;
+            }
+
+            var sentRate = Math.Max(0, row.Sent - previous.Sent) / elapsed;
+            var receivedRate = Math.Max(0, row.Received - previous.Received) / elapsed;
+            totalSentRate += sentRate;
+            totalReceivedRate += receivedRate;
+            var combinedRate = sentRate + receivedRate;
+
+            if (combinedRate >= HighTrafficThresholdBytesPerSecond && elapsed <= 2)
+            {
+                _highTrafficDurations.TryGetValue(row.Pid, out var duration);
+                duration += elapsed;
+                _highTrafficDurations[row.Pid] = duration;
+                if (duration >= HighTrafficDurationSeconds && combinedRate > highRate)
+                {
+                    highRate = combinedRate;
+                    highProcessName = names.TryGetValue(row.Pid, out var name) ? name : GetProcessName(row.Pid);
+                }
+            }
+            else
+            {
+                _highTrafficDurations.Remove(row.Pid);
+            }
+        }
+
+        foreach (var pid in _lastProcessTotals.Keys.Where(pid => !currentTotals.ContainsKey(pid)).ToArray())
+            _highTrafficDurations.Remove(pid);
+
+        _lastProcessTotals.Clear();
+        foreach (var pair in currentTotals)
+            _lastProcessTotals[pair.Key] = pair.Value;
+        _lastProcessSampleTime = now;
+        _trayUploadRate = totalSentRate;
+        _trayDownloadRate = totalReceivedRate;
+        _highTrafficProcessName = highProcessName;
+        _highTrafficProcessRate = highRate;
+        UpdateTrayIcon();
+    }
+
+    private void UpdateTrayIcon()
+    {
+        var highTraffic = !string.IsNullOrWhiteSpace(_highTrafficProcessName);
+        var nextIcon = CreateTrayIcon(
+            FormatTrayIconRate(_trayUploadRate),
+            FormatTrayIconRate(_trayDownloadRate),
+            highTraffic);
+        var previousIcon = _trayIcon.Icon;
+        _trayIcon.Icon = nextIcon;
+        previousIcon?.Dispose();
+
+        var tooltip = $"U {_trayUploadRate / (1024 * 1024):0.0} D {_trayDownloadRate / (1024 * 1024):0.0} MB/s";
+        if (highTraffic)
+            tooltip += $" | HIGH {_highTrafficProcessName} {_highTrafficProcessRate / (1024 * 1024):0.0} MB/s";
+        _trayIcon.Text = tooltip.Length <= 63 ? tooltip : tooltip.Substring(0, 63);
+    }
+
+    private void HideToTray()
+    {
+        Hide();
+        ShowInTaskbar = false;
+    }
+
+    private void RestoreFromTray()
+    {
+        ShowInTaskbar = true;
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private static string FormatTrayIconRate(double bytesPerSecond)
+    {
+        if (bytesPerSecond >= 100 * 1024 * 1024) return "99+M";
+        if (bytesPerSecond >= 10 * 1024 * 1024) return $"{bytesPerSecond / (1024 * 1024):0}M";
+        if (bytesPerSecond >= 1024 * 1024) return $"{bytesPerSecond / (1024 * 1024):0.0}M";
+        return $"{bytesPerSecond / 1024:0}k";
+    }
+
+    private static Icon CreateTrayIcon(string uploadRate, string downloadRate, bool highTraffic)
+    {
+        using var bitmap = new Bitmap(32, 32);
+        using (var graphics = Graphics.FromImage(bitmap))
+        using (var font = new Font("Segoe UI", 8, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var background = new SolidBrush(highTraffic ? Color.Firebrick : Color.FromArgb(38, 48, 62)))
+        using (var foreground = new SolidBrush(Color.White))
+        {
+            graphics.Clear(Color.Transparent);
+            graphics.FillRectangle(background, 0, 0, bitmap.Width, bitmap.Height);
+            graphics.DrawString("U" + uploadRate, font, foreground, 1, 3);
+            graphics.DrawString("D" + downloadRate, font, foreground, 1, 17);
+        }
+
+        var handle = bitmap.GetHicon();
+        try
+        {
+            using var icon = Icon.FromHandle(handle);
+            return (Icon)icon.Clone();
+        }
+        finally
+        {
+            DestroyIcon(handle);
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr iconHandle);
 
     private int? GetSelectedPid()
     {
@@ -534,8 +775,27 @@ public sealed class MainForm : Form
             return;
         }
 
+        string rememberedName;
+        string rememberedPath;
+        lock (_gate)
+        {
+            rememberedName = _processNames.TryGetValue(pid.Value, out var name) ? name : null;
+            _processPaths.TryGetValue(pid.Value, out rememberedPath);
+        }
+
         try
         {
+            if (!string.IsNullOrWhiteSpace(rememberedPath))
+            {
+                var existing = TetheringRuleManager.FindByExecutablePath(rememberedPath);
+                if (existing != null)
+                {
+                    ShowExistingTetheringRule(existing);
+                    return;
+                }
+            }
+
+            var currentSsid = TetheringRuleManager.GetCurrentSsid();
             using var process = Process.GetProcessById(pid.Value);
             var name = process.ProcessName;
             if (IsProtectedProcess(pid.Value, name))
@@ -559,32 +819,72 @@ public sealed class MainForm : Form
                     "등록 보호", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            var existingRule = TetheringRuleManager.FindByExecutablePath(path);
+            if (existingRule != null)
+            {
+                ShowExistingTetheringRule(existingRule);
+                return;
+            }
 
+            var networkDescription = string.IsNullOrWhiteSpace(currentSsid)
+                ? "현재 연결된 Wi-Fi SSID를 확인하지 못했습니다. 이 규칙은 Windows 데이터 통신 연결을 대상으로 합니다."
+                : $"현재 연결된 Wi-Fi SSID '{currentSsid}'를 규칙에 저장합니다. Windows 데이터 통신 연결도 대상으로 합니다.";
             var answer = MessageBox.Show(
                 this,
                 $"{name} (PID {pid})의 실행 파일에 규칙을 등록할까요?\n\n{path}\n\n" +
-                $"SSID가 '{TetheringRuleManager.BlockedSsid}'이거나 Windows 데이터 통신 연결이면 " +
-                "이 경로와 일치하는 실행 중 프로세스들을 강제 종료합니다. 같은 앱의 다른 인스턴스도 대상이 됩니다.\n\n" +
-                "조건이 해제되면 EXE를 한 번 다시 실행하지만, 저장하지 않은 작업·열린 파일·원래 실행 인수는 복구되지 않습니다. " +
+                $"{networkDescription}\n\n" +
+                "등록한 SSID 또는 Windows 데이터 통신 연결이면 " +
+                "이 경로와 일치하는 실행 중 프로세스와 해당 프로세스에서 실행 중인 서비스를 정지하고, " +
+                "Windows 방화벽에서도 네트워크 통신을 차단합니다. 같은 앱의 다른 인스턴스도 대상이 됩니다.\n\n" +
+                "조건이 해제되면 정지된 서비스 또는 EXE를 다시 실행하지만, 저장하지 않은 작업·열린 파일·원래 실행 인수는 복구되지 않습니다. " +
                 "규칙 설치와 동시에 감시 작업을 시작합니다.",
                 "테더링 차단 규칙 확인",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
             if (answer != DialogResult.Yes) return;
 
-            var rule = TetheringRuleManager.Register(path, name);
+            var rule = TetheringRuleManager.Register(path, name, currentSsid);
             MessageBox.Show(
                 $"규칙과 작업 스케줄러 등록을 완료했습니다.\n\n{rule.ProcessName}\n{rule.ExecutablePath}\n\n" +
-                "현재 연결이 차단 조건에 해당하면 프로세스가 곧 종료됩니다. 조건이 해제되면 EXE가 기본 인수로 다시 실행됩니다.",
+                $"저장된 테더링 SSID: {(rule.BlockedSsids.Length == 0 ? "없음" : string.Join(", ", rule.BlockedSsids))}\n\n" +
+                "현재 연결이 차단 조건이면 프로세스·연결된 서비스를 정지하고 방화벽 차단을 적용했습니다. " +
+                "조건이 해제되면 정지한 서비스 또는 EXE를 다시 실행합니다.",
                 "테더링 차단 등록",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
+        }
+        catch (TetheringRuleAlreadyRegisteredException ex)
+        {
+            ShowExistingTetheringRule(ex.Rule);
+        }
+        catch (ArgumentException ex) when (
+            ex.ParamName == "processId" && !string.IsNullOrWhiteSpace(rememberedName))
+        {
+            var processName = Path.GetFileNameWithoutExtension(rememberedName);
+            var matchingRules = TetheringRuleManager.FindByProcessName(processName);
+            if (matchingRules.Length > 0)
+            {
+                ShowExistingTetheringRule(matchingRules[0]);
+                return;
+            }
+
+            MessageBox.Show(
+                "선택한 프로세스가 이미 종료되어 실행 파일 경로를 확인할 수 없습니다. 목록을 새로 고친 뒤 다시 선택하세요.",
+                "테더링 차단 등록", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
             MessageBox.Show("테더링 차단 규칙을 등록하지 못했습니다.\n" + ex.Message,
                 "등록 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    private void ShowExistingTetheringRule(TetheringRule rule)
+    {
+        MessageBox.Show(
+            $"이미 차단 규칙에 등록되어 있습니다.\n\n{rule.ProcessName}\n{rule.ExecutablePath}\n\n" +
+            "등록된 규칙은 '차단 규칙 관리'에서 확인할 수 있습니다.",
+            "이미 등록된 규칙", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void ManageTetheringRules()
@@ -602,7 +902,7 @@ public sealed class MainForm : Form
 
     private static void ForceStopProcess(Process process, string name, int pid)
     {
-        process.Kill(entireProcessTree: false);
+        process.Kill();
         if (process.WaitForExit(2500))
             MessageBox.Show($"{name} (PID {pid})을(를) 강제 종료했습니다.", "프로세스 종료");
         else
@@ -688,6 +988,9 @@ public sealed class MainForm : Form
             "• 연결 상세: 선택한 프로세스가 통신한 주소별 사용량을 봅니다.\n" +
             "• 프로세스 종료: 먼저 정상 종료를 요청하며, 강제 종료는 별도 확인이 필요합니다.\n" +
             "• CSV 저장: 주소별 집계 내용을 파일로 저장합니다.\n\n" +
+            "• 트레이 아이콘: 업로드/다운로드 속도를 표시합니다. 한 프로세스가 초당 3 MiB 이상을 3초 연속 전송하면 빨간색으로 바뀝니다. " +
+            "창 닫기/최소화는 트레이로 숨기며, 아이콘 더블클릭으로 창을 복원합니다.\n" +
+            "• 테더링 차단 규칙: 현재 연결된 Wi-Fi 이름을 자동 저장하고, 다른 테더링 장비 이름은 규칙 관리에서 추가할 수 있습니다.\n\n" +
             "관리자 권한이 필요합니다. 통신 내용은 수집하지 않습니다. Windows 측 집계이므로 " +
             "통신 헤더·재전송·휴대폰의 다른 연결 등으로 휴대폰 표시량과 차이가 날 수 있습니다.",
             "사용 안내", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -703,6 +1006,19 @@ public sealed class MainForm : Form
         catch
         {
             return $"PID {pid}";
+        }
+    }
+
+    private static string GetProcessExecutablePath(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.MainModule?.FileName;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return null;
         }
     }
 

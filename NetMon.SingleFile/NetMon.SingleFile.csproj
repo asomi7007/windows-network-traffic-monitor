@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <ApplicationManifest>..\NetMon\app.manifest</ApplicationManifest>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+    <AssemblyName>NetMon</AssemblyName>
+    <RootNamespace>NetMon</RootNamespace>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\NetMon\MainForm.cs" Link="MainForm.cs" />
+    <Compile Include="..\NetMon\Program.cs" Link="Program.cs" />
+    <Compile Include="..\NetMon\TetheringRuleManager.cs" Link="TetheringRuleManager.cs" />
+    <EmbeddedResource Include="..\NetMon\Scripts\TetheringGuard.ps1" LogicalName="NetMon.Scripts.TetheringGuard.ps1" />
+    <EmbeddedResource Include="$(NuGetPackageRoot)microsoft.diagnostics.tracing.traceevent\3.1.16\build\native\amd64\*.dll">
+      <LogicalName>costuraX64.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <None Remove="$(NuGetPackageRoot)microsoft.diagnostics.tracing.traceevent\3.1.16\build\native\amd64\*.dll" />
+    <Reference Include="System.Runtime.Serialization" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="3.1.16" />
+    <PackageReference Include="Fody" Version="6.9.3" PrivateAssets="All" />
+    <PackageReference Include="Costura.Fody" Version="6.0.0" PrivateAssets="All" />
+  </ItemGroup>
+
+</Project>

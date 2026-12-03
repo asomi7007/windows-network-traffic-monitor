@@ -4,6 +4,9 @@
 
 # Local published binaries
 /release/
+/release-single/
+/NetMon.SingleFile/publish/
+/NetMon.SingleFile/FodyWeavers.xsd
 
 # User-specific IDE files
 .vs/
